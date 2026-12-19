@@ -52,48 +52,121 @@ class Issue:
 # AST parsing
 # ---------------------------------------------------------------------------
 
-_TARGET_VARS = {"revision", "down_revision", "branch_labels", "depends_on"}
+_TARGET_VARS = ("revision", "down_revision", "branch_labels", "depends_on")
+
+
+class UnreadableMigration(Exception):
+    """A candidate file that cannot be read as a migration."""
+
+
+@dataclass
+class LoadResult:
+    migrations: List[MigrationInfo] = field(default_factory=list)
+    helpers: List[Path] = field(default_factory=list)
+    unreadable: List[Tuple[Path, str]] = field(default_factory=list)
+    candidates: int = 0
 
 
 def _extract_value(node: ast.expr) -> Union[str, Tuple[str, ...], None]:
-    """Extract a constant string, None, or tuple of strings from an AST node."""
+    """Extract a string, None, or a tuple, list or set of strings.
+
+    Anything else raises UnreadableMigration. An empty collection is None.
+    """
     if isinstance(node, ast.Constant):
-        if node.value is None:
-            return None
-        if isinstance(node.value, str):
+        if node.value is None or isinstance(node.value, str):
             return node.value
-    if isinstance(node, ast.Tuple):
+    elif isinstance(node, (ast.Tuple, ast.List, ast.Set)):
         elements: list[str] = []
         for elt in node.elts:
-            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                elements.append(elt.value)
-        if elements:
-            return tuple(elements)
-    return None
+            if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                raise UnreadableMigration(
+                    f"collection contains a non-string ({type(elt).__name__})"
+                )
+            elements.append(elt.value)
+        return tuple(elements) if elements else None
+    raise UnreadableMigration(f"unsupported value: {type(node).__name__}")
+
+
+def _names_in(target: ast.expr) -> List[str]:
+    """All plain names bound by an assignment target, including unpacking."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [n for elt in target.elts for n in _names_in(elt)]
+    if isinstance(target, ast.Starred):
+        return _names_in(target.value)
+    return []
+
+
+def _read_source(path: Path) -> str:
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise UnreadableMigration(f"cannot be opened: {exc.strerror or exc}")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise UnreadableMigration(f"not valid UTF-8 (byte {exc.start})")
 
 
 def parse_migration_file(path: Path) -> Optional[MigrationInfo]:
-    """Parse a single migration file and extract revision metadata."""
+    """Parse one candidate file.
+
+    Returns None for a helper that sets none of the metadata names.
+    Raises UnreadableMigration when the file cannot be read as a migration.
+    """
+    source = _read_source(path)
     try:
-        source = path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(path))
-    except (SyntaxError, OSError) as exc:
-        print(f"  SKIP  {path.name}: {exc}", file=sys.stderr)
-        return None
+    except SyntaxError as exc:
+        raise UnreadableMigration(f"syntax error: {exc.msg} (line {exc.lineno})")
+    except ValueError as exc:  # null bytes on Python < 3.12
+        raise UnreadableMigration(f"syntax error: {exc}")
 
     values: dict[str, Union[str, Tuple[str, ...], None]] = {}
     for node in tree.body:
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id in _TARGET_VARS
-        ):
-            values[node.targets[0].id] = _extract_value(node.value)
+        if isinstance(node, ast.Assign):
+            if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if name in _TARGET_VARS:
+                    try:
+                        values[name] = _extract_value(node.value)
+                    except UnreadableMigration as exc:
+                        raise UnreadableMigration(f"'{name}': {exc}")
+                continue
+            bound = [n for t in node.targets for n in _names_in(t)]
+            hit = [n for n in bound if n in _TARGET_VARS]
+            if hit:
+                raise UnreadableMigration(
+                    f"'{hit[0]}' is set by chained or unpacking assignment"
+                )
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            name = node.target.id
+            if name not in _TARGET_VARS:
+                continue
+            if node.value is None:
+                raise UnreadableMigration(f"'{name}' is annotated but not assigned")
+            try:
+                values[name] = _extract_value(node.value)
+            except UnreadableMigration as exc:
+                raise UnreadableMigration(f"'{name}': {exc}")
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            if node.target.id in _TARGET_VARS:
+                raise UnreadableMigration(
+                    f"'{node.target.id}' is set by augmented assignment"
+                )
 
-    revision = values.get("revision")
-    if not isinstance(revision, str):
-        return None  # not a migration file (e.g. __init__.py)
+    if not values:
+        return None  # helper module
+    if "revision" not in values:
+        raise UnreadableMigration(
+            f"sets {', '.join(sorted(values))} but not 'revision'"
+        )
+    revision = values["revision"]
+    if not isinstance(revision, str) or not revision:
+        raise UnreadableMigration("'revision' must be a non-empty string")
+    if "down_revision" not in values:
+        raise UnreadableMigration("sets 'revision' but not 'down_revision'")
 
     return MigrationInfo(
         file_path=path,
@@ -104,16 +177,24 @@ def parse_migration_file(path: Path) -> Optional[MigrationInfo]:
     )
 
 
-def load_migrations(dir_path: Path) -> List[MigrationInfo]:
-    """Load all migration files from a directory."""
-    migrations: list[MigrationInfo] = []
+def load_migrations(dir_path: Path) -> LoadResult:
+    """Load every candidate file in a directory, sorting them into
+    migrations, helpers and unreadable files."""
+    result = LoadResult()
     for path in sorted(dir_path.glob("*.py")):
         if path.name.startswith("__"):
             continue
-        info = parse_migration_file(path)
-        if info is not None:
-            migrations.append(info)
-    return migrations
+        result.candidates += 1
+        try:
+            info = parse_migration_file(path)
+        except UnreadableMigration as exc:
+            result.unreadable.append((path, str(exc)))
+            continue
+        if info is None:
+            result.helpers.append(path)
+        else:
+            result.migrations.append(info)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -500,13 +581,34 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Error: '{migrations_dir}' is not a directory", file=sys.stderr)
         return 2
 
-    migrations = load_migrations(migrations_dir)
-    if not migrations:
+    loaded = load_migrations(migrations_dir)
+    if loaded.candidates == 0:
         print("No migration files found.")
         return 0
 
+    if loaded.unreadable:
+        for path, reason in loaded.unreadable:
+            print(f"  ERROR {path.name}: {reason}", file=sys.stderr)
+        print(
+            f"Error: {len(loaded.unreadable)} migration file(s) could not be read; "
+            "graph checks skipped.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if not loaded.migrations:
+        print(
+            f"Error: {loaded.candidates} .py file(s) found in '{migrations_dir}', "
+            "but none is a migration.",
+            file=sys.stderr,
+        )
+        return 2
+
+    for path in loaded.helpers:
+        print(f"  NOTE  {path.name}: no Alembic metadata, ignored", file=sys.stderr)
+
     graph = MigrationGraph(
-        migrations=migrations,
+        migrations=loaded.migrations,
         branch_mode=args.branch_mode,
         merge_mode=args.merge_mode,
         ordering_mode=args.ordering_mode,
