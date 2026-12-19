@@ -25,14 +25,15 @@ Trade-offs:
 
 - It validates revision graph structure only, not SQL, schema state, or
   `upgrade()` / `downgrade()` behavior.
-- It only understands statically assigned Alembic metadata.
-- Files with syntax or read errors are skipped with a `SKIP` message on stderr,
-  not reported as checker errors.
+- It only understands statically assigned Alembic metadata. A migration it
+  cannot read is an error, never silently skipped (see
+  [Unreadable migrations](#unreadable-migrations)).
 
 ## Requirements
 
 - Python 3.9 or newer.
-- Alembic migration files using standard top-level metadata assignments:
+- Alembic migration files using top-level metadata assignments, plain or
+  annotated:
 
 ```python
 revision = "202604160001"
@@ -41,11 +42,25 @@ branch_labels = None
 depends_on = None
 ```
 
+```python
+revision: str = "202604160001"
+down_revision: Union[str, Sequence[str], None] = "202604150001"
+branch_labels: str | Sequence[str] | None = None
+depends_on: Union[str, Sequence[str], None] = None
+```
+
+The annotation is never inspected, and a file may mix both styles. When a name
+is assigned more than once, the last assignment wins.
+
 Supported metadata values are:
 
 - `str`
 - `None`
-- tuple of strings, for example `("rev_a", "rev_b")`
+- a tuple, list or set of strings, for example `("rev_a", "rev_b")`. An empty
+  collection means none.
+
+A `depends_on` entry may name a branch label; it resolves to the revision that
+declares that label.
 
 ## Usage
 
@@ -60,7 +75,8 @@ python check_migrations.py \
   alembic/versions \
   --branch-mode error \
   --merge-mode error \
-  --ordering-mode off
+  --ordering-mode off \
+  --allow-revisions migration-allowlist.txt
 ```
 
 Options:
@@ -71,6 +87,7 @@ Options:
 | `--branch-mode` | `warn`, `error` | `error` | Severity for migrations that fork from the same parent. |
 | `--merge-mode` | `warn`, `error` | `error` | Severity for merge migrations with multiple `down_revision` parents. |
 | `--ordering-mode` | `off`, `warn`, `error` | `off` | Checks whether child filenames sort after parent filenames. |
+| `--allow-revisions` | file | none | Accepts the historical forks and merges it lists. See [Allowing historical branches and merges](#allowing-historical-branches-and-merges). |
 
 Exit codes:
 
@@ -78,19 +95,21 @@ Exit codes:
 | --- | --- |
 | `0` | No issues found. |
 | `1` | Warnings found, but no errors. |
-| `2` | At least one error, invalid migrations directory, or another fatal checker error. |
+| `2` | At least one error, an unreadable migration, an invalid migrations directory or allow list, or another fatal checker error. |
 
 Important: `warn` still exits with code `1`. That fails most pre-commit and CI
 steps unless you explicitly allow that exit code.
 
-If the directory exists but no migration files are loaded, the script prints
-`No migration files found.` and exits `0`.
+If the directory has no candidate `.py` files, the script prints
+`No migration files found.` and exits `0`. If it has `.py` files but none of
+them is a migration, it exits `2`.
 
 ## What It Checks
 
 The checker loads every `*.py` file in the migration directory, excluding files
-whose names start with `__`. A file is treated as a migration only when it has a
-statically parseable top-level string `revision`.
+whose names start with `__`. A file that sets any of `revision`,
+`down_revision`, `branch_labels` or `depends_on` is a migration. A file that
+sets none of them is a helper: it is ignored with a `NOTE` on stderr.
 
 Checks performed:
 
@@ -100,13 +119,63 @@ Checks performed:
 | `missing_dependency` | error | `down_revision` or `depends_on` references an unknown revision. |
 | `circular_dependency` | error | The graph contains a dependency cycle. |
 | `divergent_heads` | error | More than one head revision exists. |
-| `branching` | configurable | One revision has multiple successors. |
+| `branching` | configurable | One revision is the `down_revision` of more than one migration. |
 | `merge_migration` | configurable | A migration has multiple `down_revision` parents. |
 | `orphan` | error | A migration is unreachable from any base revision. |
 | `file_ordering` | configurable | A child migration filename sorts before or equal to its parent filename. |
 
-`depends_on` is treated as an additional dependency edge during graph analysis.
-`branch_labels` is parsed but not currently used by any check.
+`down_revision` defines the lineage, as in Alembic: heads, bases, forks and
+merges use it alone. `depends_on` only affects the order migrations run in, so
+it feeds the missing-dependency, cycle, orphan and file-ordering checks but
+never creates or hides a head. Repeated references to the same parent count
+once. When two files share a revision ID, the first file's edges are used.
+
+### Unreadable migrations
+
+Each of these is an error. Every such file is listed on stderr with the
+reason, and the checker exits `2` without running graph checks, because
+results from a partial graph would mislead:
+
+- a syntax error, null bytes, or a file that cannot be opened;
+- a file that is not valid UTF-8;
+- a metadata name set to anything but a supported value, such as a call, a
+  variable, an f-string or a tuple containing a non-string;
+- a metadata name set by chained (`a = b = ...`) or unpacking
+  (`a, b = ...`) assignment;
+- `revision` set without `down_revision`, or other metadata set without
+  `revision`;
+- `.py` files present, but none of them a migration.
+
+### Allowing historical branches and merges
+
+A project that once forked and merged its history fails the `branching` and
+`merge_migration` checks forever. `--allow-revisions FILE` accepts those old
+forks and merges without accepting new ones.
+
+The file is UTF-8 text with one revision ID per line. Blank lines and text
+after `#` are ignored. A relative path is resolved from the working directory.
+
+```text
+# 2023 billing split
+b1f0c2   # child of the old fork
+c7d9e4   # child of the old fork
+d4a8b6   # merge of the two
+```
+
+- A fork is allowed only if **every** child of the fork point is listed.
+  Listing the fork point itself has no effect.
+- A merge is allowed only if the merge revision is listed.
+- Nothing else can be allowed: multiple heads, missing dependencies, cycles,
+  duplicates, orphans and ordering are reported as usual.
+
+Allowed items appear in the report as `ALLOWED` and do not affect the exit
+code. When a fork fails because of unlisted children, the message names them.
+A missing or unreadable file, or an ID that matches no loaded revision, exits
+`2`; the second case catches typos and entries left behind after a squash.
+
+The list trusts a listed ID: editing the parents of an already listed
+migration is not detected. That is a rewrite of history and belongs in code
+review.
 
 ## Architecture
 
@@ -129,9 +198,9 @@ Dependency model:
 
 ```mermaid
 flowchart LR
-    P[Parent revision] --> C[Child revision]
-    D[depends_on revision] --> C
-    C --> H[Head if no successors]
+    P[down_revision parent] -->|lineage| C[Child revision]
+    D[depends_on revision] -.->|order only| C
+    C --> H[Head if no migration names it in down_revision]
 ```
 
 ## Example Output
@@ -213,6 +282,23 @@ repos:
           - warn
 ```
 
+With an allow list for historical forks and merges:
+
+```yaml
+repos:
+  - repo: https://github.com/l4sh/alembic-migration-checker
+    rev: <tag-or-commit>
+    hooks:
+      - id: check-alembic-migrations
+        args:
+          - alembic/versions
+          - --allow-revisions
+          - alembic/migration-allowlist.txt
+```
+
+pre-commit runs hooks from the repository root, so the relative path resolves
+there.
+
 Multiple levels in the same config:
 
 ```yaml
@@ -286,8 +372,8 @@ This checker does not:
 - Validate `upgrade()` or `downgrade()` logic.
 - Validate generated SQL.
 - Compare migrations against a live database.
-- Interpret dynamically computed revision metadata.
-- Treat syntax-invalid migration files as hard failures.
+- Interpret dynamically computed revision metadata; such files are reported
+  as unreadable.
 
 For semantic validation, run this checker alongside normal Alembic commands and
 project tests.
