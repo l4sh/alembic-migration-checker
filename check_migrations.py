@@ -29,6 +29,7 @@ from typing import Dict, List, Optional, Set, Tuple, Union
 class Severity(Enum):
     ERROR = "error"
     WARNING = "warning"
+    ALLOWED = "allowed"
 
 
 @dataclass
@@ -225,6 +226,8 @@ class MigrationGraph:
     branch_mode: str = "error"
     merge_mode: str = "error"
     ordering_mode: str = "off"
+    # Revisions listed in --allow-revisions
+    allowed: Set[str] = field(default_factory=set)
 
     # built in __post_init__
     by_revision: Dict[str, MigrationInfo] = field(default_factory=dict, repr=False)
@@ -354,10 +357,19 @@ class MigrationGraph:
             if len(succs) > 1:
                 m = self.by_revision[rev]
                 succ_list = ", ".join(succs)
+                message = f"Revision '{rev}' has {len(succs)} successors (fork point): {succ_list}"
+                # A fork is allowed only when every child is listed
+                unlisted = [s for s in succs if s not in self.allowed]
+                if not unlisted:
+                    fork_severity = Severity.ALLOWED
+                else:
+                    fork_severity = severity
+                    if self.allowed:
+                        message += f"; not in allow list: {', '.join(unlisted)}"
                 issues.append(Issue(
-                    severity=severity,
+                    severity=fork_severity,
                     check="branching",
-                    message=f"Revision '{rev}' has {len(succs)} successors (fork point): {succ_list}",
+                    message=message,
                     file=m.file_path.name,
                 ))
         return issues
@@ -369,7 +381,7 @@ class MigrationGraph:
             down_list = self.down_parents[m.revision]
             if len(down_list) > 1:
                 issues.append(Issue(
-                    severity=severity,
+                    severity=Severity.ALLOWED if m.revision in self.allowed else severity,
                     check="merge_migration",
                     message=f"Migration '{m.revision}' is a merge of {len(down_list)} parents: {', '.join(down_list)}",
                     file=m.file_path.name,
@@ -518,7 +530,11 @@ def format_report(graph: MigrationGraph, issues: List[Issue]) -> str:
     # Issues
     errors = [i for i in issues if i.severity == Severity.ERROR]
     warnings = [i for i in issues if i.severity == Severity.WARNING]
-    lines.append(f"Issues: ({len(errors)} error(s), {len(warnings)} warning(s))")
+    allowed = [i for i in issues if i.severity == Severity.ALLOWED]
+    counts = f"{len(errors)} error(s), {len(warnings)} warning(s)"
+    if allowed:
+        counts += f", {len(allowed)} allowed"
+    lines.append(f"Issues: ({counts})")
     lines.append("")
 
     if not issues:
@@ -582,7 +598,29 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default="off",
         help="Check filename order matches dependency order (default: off)",
     )
+    parser.add_argument(
+        "--allow-revisions",
+        type=Path,
+        metavar="FILE",
+        help=(
+            "File listing revision IDs, one per line, whose historical forks "
+            "and merges are accepted"
+        ),
+    )
     return parser.parse_args(argv)
+
+
+def read_allowlist(path: Path) -> Set[str]:
+    """Read revision IDs, one per line; blank lines and '#' comments ignored.
+
+    Raises OSError or UnicodeDecodeError when the file cannot be read.
+    """
+    ids: set[str] = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        rev = line.split("#", 1)[0].strip()
+        if rev:
+            ids.add(rev)
+    return ids
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -592,6 +630,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not migrations_dir.is_dir():
         print(f"Error: '{migrations_dir}' is not a directory", file=sys.stderr)
         return 2
+
+    allowed: set[str] = set()
+    if args.allow_revisions is not None:
+        try:
+            allowed = read_allowlist(args.allow_revisions)
+        except (OSError, UnicodeDecodeError) as exc:
+            print(
+                f"Error: cannot read allow list '{args.allow_revisions}': {exc}",
+                file=sys.stderr,
+            )
+            return 2
 
     loaded = load_migrations(migrations_dir)
     if loaded.candidates == 0:
@@ -619,11 +668,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     for path in loaded.helpers:
         print(f"  NOTE  {path.name}: no Alembic metadata, ignored", file=sys.stderr)
 
+    known = {m.revision for m in loaded.migrations}
+    unknown = sorted(allowed - known)
+    if unknown:
+        print(
+            f"Error: allow list '{args.allow_revisions}' names unknown "
+            f"revision(s): {', '.join(unknown)}",
+            file=sys.stderr,
+        )
+        return 2
+
     graph = MigrationGraph(
         migrations=loaded.migrations,
         branch_mode=args.branch_mode,
         merge_mode=args.merge_mode,
         ordering_mode=args.ordering_mode,
+        allowed=allowed,
     )
     issues = graph.check_all()
 

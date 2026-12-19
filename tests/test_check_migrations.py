@@ -1,5 +1,6 @@
 import contextlib
 import io
+import os
 import shutil
 import sys
 import tempfile
@@ -154,6 +155,96 @@ class GraphRules(unittest.TestCase):
             (d / "003_b1.py").write_text('revision = "b1"\ndown_revision = None\n')
             types = issue_types(d, ordering_mode="error")
             self.assertIn(("file_ordering", "error"), types)
+
+
+class AllowRevisions(TempDirTest):
+    ALLOW = str(FIXTURES / "allowlist" / "allow.txt")
+
+    def add(self, d, fname, rev, down):
+        (d / fname).write_text(f"revision = {rev!r}\ndown_revision = {down!r}\n")
+
+    def check(self, d, allow=None):
+        return run(d, "--allow-revisions", allow or self.ALLOW)
+
+    def test_without_list_history_fails(self):
+        code, _, _ = run(FIXTURES / "allowlist" / "history")
+        self.assertEqual(code, 2)
+
+    def test_history_passes(self):
+        code, out, _ = self.check(FIXTURES / "allowlist" / "history")
+        self.assertEqual(code, 0, out)
+        self.assertIn("ALLOWED [branching]", out)
+        self.assertIn("ALLOWED [merge_migration]", out)
+        self.assertIn("2 allowed", out)
+        self.assertIn("Result: PASS", out)
+
+    def test_new_linear_revision_passes(self):
+        d = self.copy("allowlist/history")
+        self.add(d, "006_f1.py", "f1", "e1")
+        code, out, _ = self.check(d)
+        self.assertEqual(code, 0, out)
+
+    def test_new_child_of_old_fork_fails_even_when_merged(self):
+        d = self.copy("allowlist/history")
+        self.add(d, "006_x1.py", "x1", "a1")
+        self.add(d, "007_y1.py", "y1", ("e1", "x1"))
+        code, out, _ = self.check(d)
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR [branching] Revision 'a1'", out)
+        self.assertIn("not in allow list: x1", out)
+        self.assertIn("ERROR [merge_migration] Migration 'y1'", out)
+
+    def test_new_fork_at_listed_merge_fails(self):
+        d = self.copy("allowlist/history")
+        self.add(d, "006_f1.py", "f1", "d1")
+        code, out, _ = self.check(d)
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR [branching] Revision 'd1'", out)
+        self.assertIn("not in allow list: e1, f1", out)
+
+    def test_new_merge_fails(self):
+        d = self.copy("allowlist/history")
+        self.add(d, "006_z1.py", "z1", None)
+        self.add(d, "007_m1.py", "m1", ("e1", "z1"))
+        code, out, _ = self.check(d)
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR [merge_migration] Migration 'm1'", out)
+
+    def test_listing_fork_point_has_no_effect(self):
+        allow = self.tmp / "allow.txt"
+        allow.write_text("a1\nd1\n")
+        code, out, _ = self.check(FIXTURES / "allowlist" / "history", str(allow))
+        self.assertEqual(code, 2)
+        self.assertIn("not in allow list: b1, c1", out)
+
+    def test_other_issues_not_allowed(self):
+        d = self.copy("allowlist/history")
+        self.add(d, "006_f1.py", "f1", None)  # second head
+        code, out, _ = self.check(d)
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR [divergent_heads]", out)
+
+    def test_unknown_id_fails(self):
+        allow = self.tmp / "allow.txt"
+        allow.write_text("b1\nc1\nd1\nq9  # left behind by a squash\n")
+        code, out, err = self.check(FIXTURES / "allowlist" / "history", str(allow))
+        self.assertEqual(code, 2)
+        self.assertIn("unknown revision(s): q9", err)
+        self.assertEqual(out, "")
+
+    def test_missing_file_fails(self):
+        code, _, err = self.check(
+            FIXTURES / "allowlist" / "history", str(self.tmp / "nope.txt")
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("cannot read allow list", err)
+
+    def test_relative_path_from_working_directory(self):
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(FIXTURES / "allowlist")
+        code, out, _ = run("history", "--allow-revisions", "allow.txt")
+        self.assertEqual(code, 0, out)
 
 
 class Unreadable(TempDirTest):
