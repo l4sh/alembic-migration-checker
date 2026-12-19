@@ -91,6 +91,71 @@ class Values(unittest.TestCase):
         self.assertIsNone(g.by_revision["a3"].depends_on)  # empty list means none
 
 
+class GraphRules(unittest.TestCase):
+    def test_depends_on_same_parent_is_linear(self):
+        d = FIXTURES / "graph" / "depends_on_same_parent"
+        self.assertEqual(issue_types(d), [])
+        self.assertEqual(run(d)[0], 0)
+
+    def test_depends_on_sibling_leaves_two_heads(self):
+        d = FIXTURES / "graph" / "depends_on_sibling"
+        g = graph(d)
+        self.assertEqual(g._get_heads(), ["b1", "c1"])
+        self.assertIn(("divergent_heads", "error"), issue_types(d))
+        self.assertIn(("branching", "error"), issue_types(d))
+
+    def test_depends_on_second_root_leaves_two_heads(self):
+        d = FIXTURES / "graph" / "depends_on_second_root"
+        g = graph(d)
+        self.assertEqual(g._get_heads(), ["c1", "m1"])
+        self.assertEqual(g._get_bases(), ["a1", "c1"])
+        self.assertEqual(issue_types(d), [("divergent_heads", "error")])
+
+    def test_repeated_parent_counts_once(self):
+        d = FIXTURES / "graph" / "repeated_parent"
+        self.assertEqual(issue_types(d), [])
+
+    def test_label_dependency_resolves(self):
+        d = FIXTURES / "graph" / "label_dependency"
+        self.assertEqual(issue_types(d), [])
+        self.assertEqual(graph(d).parents["a3"], ["a2", "a1"])
+
+    def test_duplicate_keeps_first_files_edges(self):
+        d = FIXTURES / "graph" / "duplicate_first_wins"
+        g = graph(d)
+        self.assertEqual(g.down_parents["a2"], ["a1"])
+        self.assertEqual(g._get_bases(), ["a1"])
+        self.assertEqual(issue_types(d), [("duplicate_revision", "error")])
+        self.assertEqual(run(d)[0], 2)
+
+    def test_dependency_edges_still_checked(self):
+        d = FIXTURES / "graph" / "depends_on_second_root"
+        code, out, _ = run(d, "--ordering-mode", "error")
+        self.assertNotIn("file_ordering", out)
+
+    def test_dependency_edges_feed_missing_cycles_and_ordering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "001_a1.py").write_text('revision = "a1"\ndown_revision = None\n')
+            (d / "002_a2.py").write_text(
+                'revision = "a2"\ndown_revision = "a1"\ndepends_on = "zz"\n'
+            )
+            self.assertIn(("missing_dependency", "error"), issue_types(d))
+            (d / "002_a2.py").write_text(
+                'revision = "a2"\ndown_revision = "a1"\ndepends_on = "a3"\n'
+            )
+            (d / "003_a3.py").write_text('revision = "a3"\ndown_revision = "a2"\n')
+            self.assertIn(("circular_dependency", "error"), issue_types(d))
+            # a2 depends on a second root whose file sorts after it
+            (d / "002_a2.py").write_text(
+                'revision = "a2"\ndown_revision = "a1"\ndepends_on = "b1"\n'
+            )
+            (d / "003_a3.py").unlink()
+            (d / "003_b1.py").write_text('revision = "b1"\ndown_revision = None\n')
+            types = issue_types(d, ordering_mode="error")
+            self.assertIn(("file_ordering", "error"), types)
+
+
 class Unreadable(TempDirTest):
     REASONS = {
         "syntax_error": "syntax error",

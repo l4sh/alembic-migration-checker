@@ -210,6 +210,11 @@ def _to_list(val: Union[str, Tuple[str, ...], None]) -> List[str]:
     return list(val)
 
 
+def _dedup(items: List[str]) -> List[str]:
+    """Drop repeats, keeping first-seen order."""
+    return list(dict.fromkeys(items))
+
+
 # ---------------------------------------------------------------------------
 # Graph analysis
 # ---------------------------------------------------------------------------
@@ -223,12 +228,16 @@ class MigrationGraph:
 
     # built in __post_init__
     by_revision: Dict[str, MigrationInfo] = field(default_factory=dict, repr=False)
+    # All edges (down_revision and depends_on): ordering, cycles, orphans.
     successors: Dict[str, List[str]] = field(default_factory=lambda: defaultdict(list), repr=False)
     parents: Dict[str, List[str]] = field(default_factory=dict, repr=False)
+    # Lineage (down_revision only): heads, bases, forks, merges.
+    children: Dict[str, List[str]] = field(default_factory=lambda: defaultdict(list), repr=False)
+    down_parents: Dict[str, List[str]] = field(default_factory=dict, repr=False)
     _duplicate_issues: List[Issue] = field(default_factory=list, repr=False)
 
     def __post_init__(self) -> None:
-        # Build lookup, detect duplicates
+        # Build lookup, detect duplicates; the first file wins
         for m in self.migrations:
             if m.revision in self.by_revision:
                 other = self.by_revision[m.revision]
@@ -244,13 +253,28 @@ class MigrationGraph:
             else:
                 self.by_revision[m.revision] = m
 
-        # Build edges
+        # A depends_on entry may name a branch label
+        labels: dict[str, str] = {}
+        for m in self.by_revision.values():
+            for label in _to_list(m.branch_labels):
+                labels.setdefault(label, m.revision)
+
+        def resolve(ref: str) -> str:
+            if ref not in self.by_revision and ref in labels:
+                return labels[ref]
+            return ref
+
+        # Build edges; repeated references to the same parent count once
         self.successors = defaultdict(list)
-        for m in self.migrations:
-            if m.revision not in self.by_revision:
-                continue  # skip duplicate
-            parent_ids = _to_list(m.down_revision) + _to_list(m.depends_on)
+        self.children = defaultdict(list)
+        for m in self.by_revision.values():
+            down_ids = _dedup(_to_list(m.down_revision))
+            dep_ids = [resolve(d) for d in _to_list(m.depends_on)]
+            parent_ids = _dedup(down_ids + dep_ids)
+            self.down_parents[m.revision] = down_ids
             self.parents[m.revision] = parent_ids
+            for pid in down_ids:
+                self.children[pid].append(m.revision)
             for pid in parent_ids:
                 self.successors[pid].append(m.revision)
 
@@ -302,24 +326,12 @@ class MigrationGraph:
         return []
 
     def _get_heads(self) -> List[str]:
-        """Revisions with no successors."""
-        all_revisions = set(self.by_revision.keys())
-        has_successor = {pid for succs in self.successors.values() for pid in succs if pid in all_revisions}
-        # A head is a revision that never appears as a parent (i.e. no successor points to it)
-        # Actually: a head has no successors — no one lists it as their parent
-        heads: list[str] = []
-        for rev in all_revisions:
-            succs = [s for s in self.successors.get(rev, []) if s in self.by_revision]
-            if not succs:
-                heads.append(rev)
-        return sorted(heads)
+        """Revisions that no other revision names in its down_revision."""
+        return sorted(rev for rev in self.by_revision if not self.children.get(rev))
 
     def _get_bases(self) -> List[str]:
-        """Revisions with no parents (down_revision is None)."""
-        return sorted(
-            rev for rev, pids in self.parents.items()
-            if not pids
-        )
+        """Revisions whose down_revision is None."""
+        return sorted(rev for rev, pids in self.down_parents.items() if not pids)
 
     def _check_divergent_heads(self) -> List[Issue]:
         heads = self._get_heads()
@@ -338,7 +350,7 @@ class MigrationGraph:
         severity = Severity.ERROR if self.branch_mode == "error" else Severity.WARNING
         issues: list[Issue] = []
         for rev in self.by_revision:
-            succs = [s for s in self.successors.get(rev, []) if s in self.by_revision]
+            succs = self.children.get(rev, [])
             if len(succs) > 1:
                 m = self.by_revision[rev]
                 succ_list = ", ".join(succs)
@@ -354,7 +366,7 @@ class MigrationGraph:
         severity = Severity.ERROR if self.merge_mode == "error" else Severity.WARNING
         issues: list[Issue] = []
         for m in self.by_revision.values():
-            down_list = _to_list(m.down_revision)
+            down_list = self.down_parents[m.revision]
             if len(down_list) > 1:
                 issues.append(Issue(
                     severity=severity,
