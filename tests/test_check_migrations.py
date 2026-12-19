@@ -112,14 +112,35 @@ class GraphRules(unittest.TestCase):
         self.assertEqual(g._get_bases(), ["a1", "c1"])
         self.assertEqual(issue_types(d), [("divergent_heads", "error")])
 
-    def test_repeated_parent_counts_once(self):
+    def test_repeated_parent_counts_once_for_forks(self):
+        # Alembic still calls ("a1", "a1") a merge point, so only the fork
+        # check deduplicates.
         d = FIXTURES / "graph" / "repeated_parent"
-        self.assertEqual(issue_types(d), [])
+        self.assertEqual(issue_types(d), [("merge_migration", "error")])
+        self.assertEqual(graph(d).children["a1"], ["a2"])
 
     def test_label_dependency_resolves(self):
         d = FIXTURES / "graph" / "label_dependency"
         self.assertEqual(issue_types(d), [])
         self.assertEqual(graph(d).parents["a3"], ["a2", "a1"])
+
+    def test_duplicate_branch_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "001_a1.py").write_text(
+                'revision = "a1"\ndown_revision = None\nbranch_labels = ("core",)\n'
+            )
+            (d / "002_a2.py").write_text(
+                'revision = "a2"\ndown_revision = "a1"\nbranch_labels = "core"\n'
+            )
+            (d / "003_a3.py").write_text(
+                'revision = "a3"\ndown_revision = "a2"\ndepends_on = "core"\n'
+            )
+            self.assertEqual(issue_types(d), [("duplicate_branch_label", "error")])
+            (d / "002_a2.py").write_text(
+                'revision = "a2"\ndown_revision = "a1"\nbranch_labels = "a3"\n'
+            )
+            self.assertIn(("duplicate_branch_label", "error"), issue_types(d))
 
     def test_duplicate_keeps_first_files_edges(self):
         d = FIXTURES / "graph" / "duplicate_first_wins"
@@ -131,8 +152,10 @@ class GraphRules(unittest.TestCase):
 
     def test_dependency_edges_still_checked(self):
         d = FIXTURES / "graph" / "depends_on_second_root"
-        code, out, _ = run(d, "--ordering-mode", "error")
-        self.assertNotIn("file_ordering", out)
+        g = graph(d)
+        self.assertEqual(g.parents["m1"], ["a2", "c1"])
+        self.assertEqual(g.down_parents["m1"], ["a2"])
+        self.assertIn("m1", g.successors["c1"])
 
     def test_dependency_edges_feed_missing_cycles_and_ordering(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -232,6 +255,21 @@ class AllowRevisions(TempDirTest):
         self.assertIn("unknown revision(s): q9", err)
         self.assertEqual(out, "")
 
+    def test_unknown_id_with_empty_directory_fails(self):
+        allow = self.tmp / "allow.txt"
+        allow.write_text("q9\n")
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        code, _, err = self.check(empty, str(allow))
+        self.assertEqual(code, 2)
+        self.assertIn("unknown revision(s): q9", err)
+
+    def test_bom_in_list(self):
+        allow = self.tmp / "allow.txt"
+        allow.write_bytes(b"\xef\xbb\xbfb1\nc1\nd1\n")
+        code, out, err = self.check(FIXTURES / "allowlist" / "history", str(allow))
+        self.assertEqual(code, 0, err)
+
     def test_missing_file_fails(self):
         code, _, err = self.check(
             FIXTURES / "allowlist" / "history", str(self.tmp / "nope.txt")
@@ -290,6 +328,48 @@ class Unreadable(TempDirTest):
         (d / "002_bad.py").unlink()
         (d / "002_bad.py").mkdir()
         self.assertUnreadable(d, "002_bad.py", "cannot be opened")
+
+    def test_compile_time_syntax_error(self):
+        d = self.copy("unreadable/no_revision")
+        (d / "002_bad.py").write_text(
+            'revision = "b9"\ndown_revision = "a1"\nreturn 1\n'
+        )
+        self.assertUnreadable(d, "002_bad.py", "syntax error")
+
+    def test_nested_bindings(self):
+        d = self.copy("unreadable/no_revision")
+        cases = [
+            'revision = "b9"\ndown_revision = None\nif True:\n    down_revision = "a1"\n',
+            'revision = "b9"\ntry:\n    down_revision = "a1"\nexcept Exception:\n    pass\n',
+            'from x import down_revision\nrevision = "b9"\n',
+            'revision = "b9"\ndown_revision = "a1"\nprint(depends_on := None)\n',
+        ]
+        for text in cases:
+            with self.subTest(text=text):
+                (d / "002_bad.py").write_text(text)
+                self.assertUnreadable(d, "002_bad.py", "compound statement")
+
+    def test_function_scope_is_ignored(self):
+        d = self.copy("unreadable/no_revision")
+        (d / "002_bad.py").write_text(
+            'revision = "a2"\ndown_revision = "a1"\n'
+            'def upgrade():\n    revision = "x"\n    for depends_on in []:\n        pass\n'
+        )
+        self.assertEqual(run(d)[0], 0)
+
+    def test_utf8_bom_is_accepted(self):
+        d = self.copy("unreadable/no_revision")
+        (d / "002_bad.py").write_bytes(
+            b'\xef\xbb\xbfrevision = "a2"\ndown_revision = "a1"\n'
+        )
+        self.assertEqual(run(d)[0], 0)
+
+    def test_annotation_after_assignment_is_fine(self):
+        d = self.copy("unreadable/no_revision")
+        (d / "002_bad.py").write_text(
+            'revision = "a2"\ndown_revision = "a1"\nrevision: str\n'
+        )
+        self.assertEqual(run(d)[0], 0)
 
     def test_annotated_without_value(self):
         d = self.copy("unreadable/no_revision")

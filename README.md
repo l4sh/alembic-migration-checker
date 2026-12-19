@@ -116,6 +116,7 @@ Checks performed:
 | Check | Severity | Description |
 | --- | --- | --- |
 | `duplicate_revision` | error | Two files define the same `revision`. |
+| `duplicate_branch_label` | error | A branch label is declared twice, or equals a revision ID. Alembic refuses both. |
 | `missing_dependency` | error | `down_revision` or `depends_on` references an unknown revision. |
 | `circular_dependency` | error | The graph contains a dependency cycle. |
 | `divergent_heads` | error | More than one head revision exists. |
@@ -128,7 +129,8 @@ Checks performed:
 merges use it alone. `depends_on` only affects the order migrations run in, so
 it feeds the missing-dependency, cycle, orphan and file-ordering checks but
 never creates or hides a head. Repeated references to the same parent count
-once. When two files share a revision ID, the first file's edges are used.
+once when looking for forks; Alembic still treats `("a", "a")` as a merge, and
+so does the checker. When two files share a revision ID, the first file's edges are used.
 
 ### Unreadable migrations
 
@@ -136,12 +138,17 @@ Each of these is an error. Every such file is listed on stderr with the
 reason, and the checker exits `2` without running graph checks, because
 results from a partial graph would mislead:
 
-- a syntax error, null bytes, or a file that cannot be opened;
-- a file that is not valid UTF-8;
+- a syntax error, including one Python only reports when compiling (such as
+  a module-level `return`), null bytes, or a file that cannot be opened;
+- a file that is not valid UTF-8 (a UTF-8 byte-order mark is accepted);
 - a metadata name set to anything but a supported value, such as a call, a
   variable, an f-string or a tuple containing a non-string;
 - a metadata name set by chained (`a = b = ...`) or unpacking
-  (`a, b = ...`) assignment;
+  (`a, b = ...`) assignment, or bound at module level inside `if`, `try`,
+  `with`, `for` or `while`, by an import, or by `:=` (function and class
+  bodies are ignored);
+- an annotation without a value (`revision: str`) for a name that is never
+  assigned;
 - `revision` set without `down_revision`, or other metadata set without
   `revision`;
 - `.py` files present, but none of them a migration.
@@ -152,7 +159,7 @@ A project that once forked and merged its history fails the `branching` and
 `merge_migration` checks forever. `--allow-revisions FILE` accepts those old
 forks and merges without accepting new ones.
 
-The file is UTF-8 text with one revision ID per line. Blank lines and text
+The file is UTF-8 text (a byte-order mark is accepted) with one revision ID per line. Blank lines and text
 after `#` are ignored. A relative path is resolved from the working directory.
 
 ```text
