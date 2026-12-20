@@ -29,6 +29,7 @@ from typing import Dict, List, Optional, Set, Tuple, Union
 class Severity(Enum):
     ERROR = "error"
     WARNING = "warning"
+    ALLOWED = "allowed"
 
 
 @dataclass
@@ -52,48 +53,164 @@ class Issue:
 # AST parsing
 # ---------------------------------------------------------------------------
 
-_TARGET_VARS = {"revision", "down_revision", "branch_labels", "depends_on"}
+_TARGET_VARS = ("revision", "down_revision", "branch_labels", "depends_on")
+
+
+class UnreadableMigration(Exception):
+    """A candidate file that cannot be read as a migration."""
+
+
+@dataclass
+class LoadResult:
+    migrations: List[MigrationInfo] = field(default_factory=list)
+    helpers: List[Path] = field(default_factory=list)
+    unreadable: List[Tuple[Path, str]] = field(default_factory=list)
+    candidates: int = 0
 
 
 def _extract_value(node: ast.expr) -> Union[str, Tuple[str, ...], None]:
-    """Extract a constant string, None, or tuple of strings from an AST node."""
+    """Extract a string, None, or a tuple, list or set of strings.
+
+    Anything else raises UnreadableMigration. An empty collection is None.
+    """
     if isinstance(node, ast.Constant):
-        if node.value is None:
-            return None
-        if isinstance(node.value, str):
+        if node.value is None or isinstance(node.value, str):
             return node.value
-    if isinstance(node, ast.Tuple):
+    elif isinstance(node, (ast.Tuple, ast.List, ast.Set)):
         elements: list[str] = []
         for elt in node.elts:
-            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                elements.append(elt.value)
-        if elements:
-            return tuple(elements)
+            if not (isinstance(elt, ast.Constant) and isinstance(elt.value, str)):
+                raise UnreadableMigration(
+                    f"collection contains a non-string ({type(elt).__name__})"
+                )
+            elements.append(elt.value)
+        return tuple(elements) if elements else None
+    raise UnreadableMigration(f"unsupported value: {type(node).__name__}")
+
+
+def _names_in(target: ast.expr) -> List[str]:
+    """All plain names bound by an assignment target, including unpacking."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [n for elt in target.elts for n in _names_in(elt)]
+    if isinstance(target, ast.Starred):
+        return _names_in(target.value)
+    return []
+
+
+def _read_source(path: Path) -> str:
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise UnreadableMigration(f"cannot be opened: {exc.strerror or exc}")
+    try:
+        return data.decode("utf-8-sig")  # Python accepts a UTF-8 BOM
+    except UnicodeDecodeError as exc:
+        raise UnreadableMigration(f"not valid UTF-8 (byte {exc.start})")
+
+
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+
+
+def _nested_binding(node: ast.AST) -> Optional[str]:
+    """A metadata name bound at module level other than by a simple top-level
+    assignment: inside if/try/with/for/while, by import, or by ':='.
+    Function and class bodies are their own scope and are skipped."""
+    stack = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, _SCOPES):
+            continue
+        if isinstance(cur, ast.Name) and isinstance(cur.ctx, (ast.Store, ast.Del)):
+            if cur.id in _TARGET_VARS:
+                return cur.id
+        if isinstance(cur, (ast.Import, ast.ImportFrom)):
+            for alias in cur.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                if bound in _TARGET_VARS:
+                    return bound
+        stack.extend(ast.iter_child_nodes(cur))
     return None
 
 
 def parse_migration_file(path: Path) -> Optional[MigrationInfo]:
-    """Parse a single migration file and extract revision metadata."""
+    """Parse one candidate file.
+
+    Returns None for a helper that sets none of the metadata names.
+    Raises UnreadableMigration when the file cannot be read as a migration.
+    """
+    source = _read_source(path)
     try:
-        source = path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(path))
-    except (SyntaxError, OSError) as exc:
-        print(f"  SKIP  {path.name}: {exc}", file=sys.stderr)
-        return None
+        # Compiling (not running) catches errors ast.parse lets through,
+        # such as a module-level 'return'.
+        compile(tree, str(path), "exec", dont_inherit=True)
+    except SyntaxError as exc:
+        raise UnreadableMigration(f"syntax error: {exc.msg} (line {exc.lineno})")
+    except ValueError as exc:  # null bytes on Python < 3.12
+        raise UnreadableMigration(f"syntax error: {exc}")
 
     values: dict[str, Union[str, Tuple[str, ...], None]] = {}
+    declared: set[str] = set()  # annotated without a value
     for node in tree.body:
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id in _TARGET_VARS
-        ):
-            values[node.targets[0].id] = _extract_value(node.value)
+        simple = isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign))
+        if simple:
+            nested = _nested_binding(node.value) if node.value is not None else None
+        else:
+            nested = _nested_binding(node)
+        if nested is None and not simple:
+            continue
+        if nested is not None:
+            raise UnreadableMigration(
+                f"'{nested}' is set inside a compound statement, by import or by ':='"
+            )
+        if isinstance(node, ast.Assign):
+            if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if name in _TARGET_VARS:
+                    try:
+                        values[name] = _extract_value(node.value)
+                    except UnreadableMigration as exc:
+                        raise UnreadableMigration(f"'{name}': {exc}")
+                continue
+            bound = [n for t in node.targets for n in _names_in(t)]
+            hit = [n for n in bound if n in _TARGET_VARS]
+            if hit:
+                raise UnreadableMigration(
+                    f"'{hit[0]}' is set by chained or unpacking assignment"
+                )
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            name = node.target.id
+            if name not in _TARGET_VARS:
+                continue
+            if node.value is None:
+                declared.add(name)  # binds nothing, like Python
+                continue
+            try:
+                values[name] = _extract_value(node.value)
+            except UnreadableMigration as exc:
+                raise UnreadableMigration(f"'{name}': {exc}")
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            if node.target.id in _TARGET_VARS:
+                raise UnreadableMigration(
+                    f"'{node.target.id}' is set by augmented assignment"
+                )
 
-    revision = values.get("revision")
-    if not isinstance(revision, str):
-        return None  # not a migration file (e.g. __init__.py)
+    unassigned = sorted(declared - set(values))
+    if unassigned:
+        raise UnreadableMigration(f"'{unassigned[0]}' is annotated but not assigned")
+    if not values:
+        return None  # helper module
+    if "revision" not in values:
+        raise UnreadableMigration(
+            f"sets {', '.join(sorted(values))} but not 'revision'"
+        )
+    revision = values["revision"]
+    if not isinstance(revision, str) or not revision:
+        raise UnreadableMigration("'revision' must be a non-empty string")
+    if "down_revision" not in values:
+        raise UnreadableMigration("sets 'revision' but not 'down_revision'")
 
     return MigrationInfo(
         file_path=path,
@@ -104,16 +221,24 @@ def parse_migration_file(path: Path) -> Optional[MigrationInfo]:
     )
 
 
-def load_migrations(dir_path: Path) -> List[MigrationInfo]:
-    """Load all migration files from a directory."""
-    migrations: list[MigrationInfo] = []
+def load_migrations(dir_path: Path) -> LoadResult:
+    """Load every candidate file in a directory, sorting them into
+    migrations, helpers and unreadable files."""
+    result = LoadResult()
     for path in sorted(dir_path.glob("*.py")):
         if path.name.startswith("__"):
             continue
-        info = parse_migration_file(path)
-        if info is not None:
-            migrations.append(info)
-    return migrations
+        result.candidates += 1
+        try:
+            info = parse_migration_file(path)
+        except UnreadableMigration as exc:
+            result.unreadable.append((path, str(exc)))
+            continue
+        if info is None:
+            result.helpers.append(path)
+        else:
+            result.migrations.append(info)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -129,6 +254,11 @@ def _to_list(val: Union[str, Tuple[str, ...], None]) -> List[str]:
     return list(val)
 
 
+def _dedup(items: List[str]) -> List[str]:
+    """Drop repeats, keeping first-seen order."""
+    return list(dict.fromkeys(items))
+
+
 # ---------------------------------------------------------------------------
 # Graph analysis
 # ---------------------------------------------------------------------------
@@ -139,15 +269,21 @@ class MigrationGraph:
     branch_mode: str = "error"
     merge_mode: str = "error"
     ordering_mode: str = "off"
+    # Revisions listed in --allow-revisions
+    allowed: Set[str] = field(default_factory=set)
 
     # built in __post_init__
     by_revision: Dict[str, MigrationInfo] = field(default_factory=dict, repr=False)
+    # All edges (down_revision and depends_on): ordering, cycles, orphans.
     successors: Dict[str, List[str]] = field(default_factory=lambda: defaultdict(list), repr=False)
     parents: Dict[str, List[str]] = field(default_factory=dict, repr=False)
+    # Lineage (down_revision only): heads, bases, forks, merges.
+    children: Dict[str, List[str]] = field(default_factory=lambda: defaultdict(list), repr=False)
+    down_parents: Dict[str, List[str]] = field(default_factory=dict, repr=False)
     _duplicate_issues: List[Issue] = field(default_factory=list, repr=False)
 
     def __post_init__(self) -> None:
-        # Build lookup, detect duplicates
+        # Build lookup, detect duplicates; the first file wins
         for m in self.migrations:
             if m.revision in self.by_revision:
                 other = self.by_revision[m.revision]
@@ -163,13 +299,41 @@ class MigrationGraph:
             else:
                 self.by_revision[m.revision] = m
 
-        # Build edges
+        # A depends_on entry may name a branch label
+        # Alembic refuses a label used twice or equal to a revision ID.
+        labels: dict[str, str] = {}
+        for m in self.by_revision.values():
+            for label in _dedup(_to_list(m.branch_labels)):
+                if label in labels or label in self.by_revision:
+                    other = labels.get(label, label)
+                    self._duplicate_issues.append(Issue(
+                        severity=Severity.ERROR,
+                        check="duplicate_branch_label",
+                        message=(
+                            f"Branch label '{label}' in revision '{m.revision}' "
+                            f"is already used by revision '{other}'"
+                        ),
+                        file=m.file_path.name,
+                    ))
+                    continue
+                labels[label] = m.revision
+
+        def resolve(ref: str) -> str:
+            if ref not in self.by_revision and ref in labels:
+                return labels[ref]
+            return ref
+
+        # Build edges; repeated references to the same parent count once
         self.successors = defaultdict(list)
-        for m in self.migrations:
-            if m.revision not in self.by_revision:
-                continue  # skip duplicate
-            parent_ids = _to_list(m.down_revision) + _to_list(m.depends_on)
+        self.children = defaultdict(list)
+        for m in self.by_revision.values():
+            down_ids = _dedup(_to_list(m.down_revision))
+            dep_ids = [resolve(d) for d in _to_list(m.depends_on)]
+            parent_ids = _dedup(down_ids + dep_ids)
+            self.down_parents[m.revision] = down_ids
             self.parents[m.revision] = parent_ids
+            for pid in down_ids:
+                self.children[pid].append(m.revision)
             for pid in parent_ids:
                 self.successors[pid].append(m.revision)
 
@@ -221,24 +385,12 @@ class MigrationGraph:
         return []
 
     def _get_heads(self) -> List[str]:
-        """Revisions with no successors."""
-        all_revisions = set(self.by_revision.keys())
-        has_successor = {pid for succs in self.successors.values() for pid in succs if pid in all_revisions}
-        # A head is a revision that never appears as a parent (i.e. no successor points to it)
-        # Actually: a head has no successors — no one lists it as their parent
-        heads: list[str] = []
-        for rev in all_revisions:
-            succs = [s for s in self.successors.get(rev, []) if s in self.by_revision]
-            if not succs:
-                heads.append(rev)
-        return sorted(heads)
+        """Revisions that no other revision names in its down_revision."""
+        return sorted(rev for rev in self.by_revision if not self.children.get(rev))
 
     def _get_bases(self) -> List[str]:
-        """Revisions with no parents (down_revision is None)."""
-        return sorted(
-            rev for rev, pids in self.parents.items()
-            if not pids
-        )
+        """Revisions whose down_revision is None."""
+        return sorted(rev for rev, pids in self.down_parents.items() if not pids)
 
     def _check_divergent_heads(self) -> List[Issue]:
         heads = self._get_heads()
@@ -257,14 +409,23 @@ class MigrationGraph:
         severity = Severity.ERROR if self.branch_mode == "error" else Severity.WARNING
         issues: list[Issue] = []
         for rev in self.by_revision:
-            succs = [s for s in self.successors.get(rev, []) if s in self.by_revision]
+            succs = self.children.get(rev, [])
             if len(succs) > 1:
                 m = self.by_revision[rev]
                 succ_list = ", ".join(succs)
+                message = f"Revision '{rev}' has {len(succs)} successors (fork point): {succ_list}"
+                # A fork is allowed only when every child is listed
+                unlisted = [s for s in succs if s not in self.allowed]
+                if not unlisted:
+                    fork_severity = Severity.ALLOWED
+                else:
+                    fork_severity = severity
+                    if self.allowed:
+                        message += f"; not in allow list: {', '.join(unlisted)}"
                 issues.append(Issue(
-                    severity=severity,
+                    severity=fork_severity,
                     check="branching",
-                    message=f"Revision '{rev}' has {len(succs)} successors (fork point): {succ_list}",
+                    message=message,
                     file=m.file_path.name,
                 ))
         return issues
@@ -273,10 +434,11 @@ class MigrationGraph:
         severity = Severity.ERROR if self.merge_mode == "error" else Severity.WARNING
         issues: list[Issue] = []
         for m in self.by_revision.values():
+            # Alembic counts a repeated parent here: ("a", "a") is a merge
             down_list = _to_list(m.down_revision)
             if len(down_list) > 1:
                 issues.append(Issue(
-                    severity=severity,
+                    severity=Severity.ALLOWED if m.revision in self.allowed else severity,
                     check="merge_migration",
                     message=f"Migration '{m.revision}' is a merge of {len(down_list)} parents: {', '.join(down_list)}",
                     file=m.file_path.name,
@@ -425,7 +587,11 @@ def format_report(graph: MigrationGraph, issues: List[Issue]) -> str:
     # Issues
     errors = [i for i in issues if i.severity == Severity.ERROR]
     warnings = [i for i in issues if i.severity == Severity.WARNING]
-    lines.append(f"Issues: ({len(errors)} error(s), {len(warnings)} warning(s))")
+    allowed = [i for i in issues if i.severity == Severity.ALLOWED]
+    counts = f"{len(errors)} error(s), {len(warnings)} warning(s)"
+    if allowed:
+        counts += f", {len(allowed)} allowed"
+    lines.append(f"Issues: ({counts})")
     lines.append("")
 
     if not issues:
@@ -489,7 +655,29 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default="off",
         help="Check filename order matches dependency order (default: off)",
     )
+    parser.add_argument(
+        "--allow-revisions",
+        type=Path,
+        metavar="FILE",
+        help=(
+            "File listing revision IDs, one per line, whose historical forks "
+            "and merges are accepted"
+        ),
+    )
     return parser.parse_args(argv)
+
+
+def read_allowlist(path: Path) -> Set[str]:
+    """Read revision IDs, one per line; blank lines and '#' comments ignored.
+
+    Raises OSError or UnicodeDecodeError when the file cannot be read.
+    """
+    ids: set[str] = set()
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        rev = line.split("#", 1)[0].strip()
+        if rev:
+            ids.add(rev)
+    return ids
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -500,16 +688,66 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Error: '{migrations_dir}' is not a directory", file=sys.stderr)
         return 2
 
-    migrations = load_migrations(migrations_dir)
-    if not migrations:
+    allowed: set[str] = set()
+    if args.allow_revisions is not None:
+        try:
+            allowed = read_allowlist(args.allow_revisions)
+        except (OSError, UnicodeDecodeError) as exc:
+            print(
+                f"Error: cannot read allow list '{args.allow_revisions}': {exc}",
+                file=sys.stderr,
+            )
+            return 2
+
+    loaded = load_migrations(migrations_dir)
+    if loaded.candidates == 0:
+        if allowed:
+            print(
+                f"Error: allow list '{args.allow_revisions}' names unknown "
+                f"revision(s): {', '.join(sorted(allowed))}",
+                file=sys.stderr,
+            )
+            return 2
         print("No migration files found.")
         return 0
 
+    if loaded.unreadable:
+        for path, reason in loaded.unreadable:
+            print(f"  ERROR {path.name}: {reason}", file=sys.stderr)
+        print(
+            f"Error: {len(loaded.unreadable)} migration file(s) could not be read; "
+            "graph checks skipped.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if not loaded.migrations:
+        print(
+            f"Error: {loaded.candidates} .py file(s) found in '{migrations_dir}', "
+            "but none is a migration.",
+            file=sys.stderr,
+        )
+        return 2
+
+    for path in loaded.helpers:
+        print(f"  NOTE  {path.name}: no Alembic metadata, ignored", file=sys.stderr)
+
+    known = {m.revision for m in loaded.migrations}
+    unknown = sorted(allowed - known)
+    if unknown:
+        print(
+            f"Error: allow list '{args.allow_revisions}' names unknown "
+            f"revision(s): {', '.join(unknown)}",
+            file=sys.stderr,
+        )
+        return 2
+
     graph = MigrationGraph(
-        migrations=migrations,
+        migrations=loaded.migrations,
         branch_mode=args.branch_mode,
         merge_mode=args.merge_mode,
         ordering_mode=args.ordering_mode,
+        allowed=allowed,
     )
     issues = graph.check_all()
 
